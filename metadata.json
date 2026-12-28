@@ -1,5 +1,5 @@
 {
   "name": "Vita-Pulse-simulation-v2",
-  "description": "Placeholder setup for the imported Ihumeran/Vita-Pulse-simulation-v2 repository, which currently only contains README.md.",
+  "description": "Investor- and clinician-grade 3D web simulation for VITA-PULSE (PulseNode Module A, DoseCore Module B, and HELIOS-AI) with interactive detection, 5-layer deployment, and clinical refill workflows.",
   "requestFramePermissions": []
 }
