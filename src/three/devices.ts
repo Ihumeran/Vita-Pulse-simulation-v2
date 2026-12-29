@@ -57,6 +57,8 @@ export function buildImplantAssembly(
 
   const tiMaterial = new THREE.MeshPhysicalMaterial({
     map: textures.titaniumMap,
+    normalMap: textures.titaniumNormal,
+    normalScale: new THREE.Vector2(0.45, 0.45),
     roughnessMap: textures.titaniumRoughness,
     color: new THREE.Color('#cfd8e3'),
     metalness: 0.92,
@@ -68,6 +70,9 @@ export function buildImplantAssembly(
 
   const tiLidCutawayMat = new THREE.MeshPhysicalMaterial({
     map: textures.titaniumMap,
+    normalMap: textures.titaniumNormal,
+    normalScale: new THREE.Vector2(0.4, 0.4),
+    roughnessMap: textures.titaniumRoughness,
     color: new THREE.Color('#cbd5e1'),
     metalness: 0.88,
     roughness: 0.24,
@@ -103,6 +108,9 @@ export function buildImplantAssembly(
 
   const siliconeMat = new THREE.MeshPhysicalMaterial({
     map: textures.siliconeMap,
+    normalMap: textures.siliconeNormal,
+    normalScale: new THREE.Vector2(0.32, 0.32),
+    roughnessMap: textures.siliconeRoughness,
     color: new THREE.Color('#bae6fd'),
     metalness: 0.0,
     roughness: 0.38,

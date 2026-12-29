@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { GLTFLoader, type GLTF } from 'three/addons/loaders/GLTFLoader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { createClinicalTextures, type ClinicalTextureSet } from './textures';
 import { buildImplantAssembly, type ImplantAssembly } from './devices';
@@ -11,7 +11,12 @@ import {
 } from './anatomy';
 import { buildSplitVesselAssembly, type SplitVesselAssembly } from './splitVessel';
 import { buildRefillingAssembly, type RefillingAssembly } from './refilling';
-import { CAMERA_PRESETS, getAssetCandidateUrls, MODEL_PATHS } from '../data/assets';
+import {
+  CAMERA_PRESETS,
+  getAssetCandidateUrls,
+  MODEL_PATHS,
+  TIMELINE_CHAPTERS,
+} from '../data/assets';
 import type {
   AssetLoadState,
   CalloutItem,
@@ -51,9 +56,18 @@ export const CALLOUT_ITEMS: CalloutItem[] = [
   },
   {
     id: 'catheter',
-    title: 'Subclavian → SVC Catheter',
+    title: 'Subclavian → SVC Entry',
     subtitle: 'Bolus route above right atrium',
     position: [0.16, 1.06, 0.14],
+    tabs: ['deployment'],
+    modes: ['layers2to4'],
+    accent: 'cyan',
+  },
+  {
+    id: 'lungs-exchange',
+    title: 'Pulmonary Exchange',
+    subtitle: 'Pulm. Art → Lungs → Pulm. Vein',
+    position: [0.96, 0.34, -0.1],
     tabs: ['deployment'],
     modes: ['layers2to4'],
     accent: 'cyan',
@@ -87,11 +101,20 @@ export const CALLOUT_ITEMS: CalloutItem[] = [
   {
     id: 'vessel-burst',
     title: 'High-Shear Thrombus',
-    subtitle: 'Targeted burst release (amber/red)',
-    position: [0.05, 0.62, 0.0],
+    subtitle: 'Shear-gated burst release (amber/red)',
+    position: [-0.08, 0.62, 0.0],
     tabs: ['deployment'],
     modes: ['layer5'],
     accent: 'amber',
+  },
+  {
+    id: 'vessel-washout',
+    title: 'Clearance / Washout',
+    subtitle: 'Lysed debris swept downstream',
+    position: [1.85, 0.22, 0.08],
+    tabs: ['deployment'],
+    modes: ['layer5'],
+    accent: 'emerald',
   },
   {
     id: 'vessel-endothelium',
@@ -119,8 +142,19 @@ const _camGoalTarget = new THREE.Vector3();
 export interface ControllerCallbacks {
   onAssetState: (state: AssetLoadState) => void;
   onCallouts: (callouts: ProjectedCallout[]) => void;
-  onMetrics: (metrics: { clotDissolution: number; shearStressPa: number }) => void;
+  onMetrics: (metrics: {
+    clotDissolution: number;
+    shearStressPa: number;
+    washoutPct: number;
+    transitStageIndex: number;
+  }) => void;
   onContextLost: (lost: boolean) => void;
+}
+
+interface CachedGltf {
+  object: THREE.Group;
+  animations: THREE.AnimationClip[];
+  source: 'proxy' | 'cdn';
 }
 
 export class VitaPulseSceneController {
@@ -135,7 +169,14 @@ export class VitaPulseSceneController {
   private splitVessel: SplitVesselAssembly;
   private refilling: RefillingAssembly;
   private heartPivot: THREE.Group;
+  private circulatoryOverlayGroup: THREE.Group;
+  private productOverlayGroup: THREE.Group;
   private activeHeartObject: THREE.Object3D | null = null;
+  private heartMixer: THREE.AnimationMixer | null = null;
+  private circulatoryGlbLoaded = false;
+  private circulatoryGlbLoading = false;
+  private productGlbLoaded = false;
+  private productGlbLoading = false;
   private gltfLoader: GLTFLoader;
   private isSoftwareGl: boolean;
   private state: SimulationState;
@@ -149,6 +190,8 @@ export class VitaPulseSceneController {
   private assetState: AssetLoadState = {
     heartSource: 'procedural',
     heartName: 'Initializing...',
+    productGlbLoaded: false,
+    circulatoryGlbStatus: 'idle',
     skeletonStatus: 'procedural',
     limbStatus: 'hidden',
     loading: true,
@@ -156,7 +199,7 @@ export class VitaPulseSceneController {
     error: null,
   };
   private resizeObserver: ResizeObserver;
-  private modelCache = new Map<string, THREE.Object3D>();
+  private modelCache = new Map<string, CachedGltf>();
   private onCanvasContextLost: (e: Event) => void;
   private onCanvasContextRestored: () => void;
   private onControlsStart: () => void;
@@ -216,23 +259,19 @@ export class VitaPulseSceneController {
     this.scene.background = new THREE.Color('#0c1320');
     this.scene.fog = new THREE.FogExp2('#0c1320', 0.055);
 
-    // Studio reflection environment on every device
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
     pmrem.dispose();
 
-    // Load Nano Banana generated PBR textures + clinical backdrop
     const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
     this.textures = createClinicalTextures(maxAniso);
     this.scene.background = this.textures.studioBackdrop;
 
-    // Camera
     const aspect = (container.clientWidth || 1280) / (container.clientHeight || 720);
     this.camera = new THREE.PerspectiveCamera(40, aspect, 0.1, 60);
     const initialPreset = CAMERA_PRESETS.detectionOverview;
     this.camera.position.set(...initialPreset.position);
 
-    // OrbitControls
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = !this.isSoftwareGl;
     this.controls.dampingFactor = 0.065;
@@ -245,7 +284,6 @@ export class VitaPulseSceneController {
     this.controls.addEventListener('start', this.onControlsStart);
     this.controls.update();
 
-    // Crisp clinical 3-point studio lighting rig
     const hemi = new THREE.HemisphereLight('#d8e8ff', '#1e293b', 0.95);
     this.scene.add(hemi);
 
@@ -272,7 +310,6 @@ export class VitaPulseSceneController {
     rim.position.set(0.5, 3.0, -5.2);
     this.scene.add(rim);
 
-    // Subtle soft clinical floor reference disc (contact grounding)
     const floor = new THREE.Mesh(
       new THREE.CircleGeometry(6.5, 64),
       new THREE.MeshStandardMaterial({
@@ -294,18 +331,28 @@ export class VitaPulseSceneController {
     (floorGrid.material as THREE.Material).opacity = 0.35;
     this.scene.add(floorGrid);
 
-    // Core 3D assemblies
     this.heartPivot = new THREE.Group();
     this.heartPivot.name = 'HeartPivot';
     this.heartPivot.position.set(0.08, -0.04, 0.06);
     this.scene.add(this.heartPivot);
 
+    this.circulatoryOverlayGroup = new THREE.Group();
+    this.circulatoryOverlayGroup.name = 'CirculatorySystemGlbOverlay';
+    this.circulatoryOverlayGroup.visible = false;
+    this.scene.add(this.circulatoryOverlayGroup);
+
     this.implants = buildImplantAssembly(this.textures, this.isSoftwareGl);
     this.scene.add(this.implants.root);
+
+    this.productOverlayGroup = new THREE.Group();
+    this.productOverlayGroup.name = 'ActualProductGlbOverlay';
+    this.productOverlayGroup.visible = false;
+    this.implants.root.add(this.productOverlayGroup);
 
     this.anatomy = buildAnatomyAssembly(this.textures);
     this.scene.add(this.anatomy.torsoGroup);
     this.scene.add(this.anatomy.skeletonGroup);
+    this.scene.add(this.anatomy.lungsGroup);
     this.scene.add(this.anatomy.vasculatureGroup);
     this.scene.add(this.anatomy.upperLimbGroup);
     this.scene.add(this.anatomy.plaqueIndicator);
@@ -324,20 +371,20 @@ export class VitaPulseSceneController {
       this.renderer.compile(this.scene, this.camera);
     }
 
-    // Load primary anatomical heart GLB immediately
-    this.setHeartModel('anatomical-heart');
+    // Boot fast with primary anatomical-human-heart.glb (1.78 MB)
+    void this.setHeartModel('anatomical-heart');
 
-    // Resize observer
     this.resizeObserver = new ResizeObserver(() => this.handleResize());
     this.resizeObserver.observe(this.container);
 
-    // Start render loop
     this.tick();
   }
 
   public updateState(next: SimulationState) {
     const prevTab = this.state.tab;
     const prevMode = this.state.deploymentMode;
+    const prevShowCirc = this.state.showCirculatoryGlb;
+    const prevShowProd = this.state.showProductGlbs;
     this.state = next;
 
     if (prevTab !== next.tab || prevMode !== next.deploymentMode) {
@@ -351,6 +398,14 @@ export class VitaPulseSceneController {
         this.applyCameraPreset(CAMERA_PRESETS.refilling);
       }
     }
+
+    if (next.showCirculatoryGlb && !prevShowCirc && !this.circulatoryGlbLoaded) {
+      void this.loadCirculatoryGlbOverlay();
+    }
+
+    if (next.showProductGlbs && !prevShowProd && !this.productGlbLoaded) {
+      void this.loadProductGlbOverlays();
+    }
   }
 
   public applyCameraPreset(preset: CameraPreset) {
@@ -359,54 +414,160 @@ export class VitaPulseSceneController {
     this.cameraTransitionActive = true;
   }
 
+  public async loadCirculatoryGlbOverlay(): Promise<void> {
+    if (this.circulatoryGlbLoaded || this.circulatoryGlbLoading) return;
+    this.circulatoryGlbLoading = true;
+    this.assetState = {
+      ...this.assetState,
+      circulatoryGlbStatus: 'loading',
+      loading: true,
+      message: 'Loading CirculatorySystem.glb (7.3 MB)...',
+      error: null,
+    };
+    this.callbacks.onAssetState({ ...this.assetState });
+
+    try {
+      const result = await this.fetchAndNormalizeGltf(MODEL_PATHS.circulatorySystem, 3.0, true);
+      result.object.position.set(0.06, 0.25, -0.02);
+      result.object.traverse((child) => {
+        if (child instanceof THREE.Mesh && child.material instanceof THREE.MeshStandardMaterial) {
+          child.material.transparent = true;
+          child.material.opacity = 0.68;
+          child.material.depthWrite = false;
+          child.material.roughness = 0.34;
+          child.material.envMapIntensity = 0.9;
+        }
+      });
+      this.circulatoryOverlayGroup.clear();
+      this.circulatoryOverlayGroup.add(result.object);
+      this.circulatoryGlbLoaded = true;
+      this.assetState = {
+        ...this.assetState,
+        circulatoryGlbStatus: 'loaded',
+        loading: false,
+        message: 'CirculatorySystem.glb loaded.',
+        error: null,
+      };
+    } catch {
+      this.assetState = {
+        ...this.assetState,
+        circulatoryGlbStatus: 'procedural',
+        loading: false,
+        message: 'Using procedural A-to-Z circulatory pathway.',
+        error: null,
+      };
+    } finally {
+      this.circulatoryGlbLoading = false;
+      this.callbacks.onAssetState({ ...this.assetState });
+    }
+  }
+
+  public async loadProductGlbOverlays(): Promise<void> {
+    if (this.productGlbLoaded || this.productGlbLoading) return;
+    this.productGlbLoading = true;
+    this.assetState = {
+      ...this.assetState,
+      loading: true,
+      message: 'Loading Module A & Module B Product GLBs...',
+      error: null,
+    };
+    this.callbacks.onAssetState({ ...this.assetState });
+
+    try {
+      const [modA, modB] = await Promise.all([
+        this.fetchAndNormalizeGltf(MODEL_PATHS.moduleAProduct, 0.62, false),
+        this.fetchAndNormalizeGltf(MODEL_PATHS.moduleBProduct, 0.78, false),
+      ]);
+
+      this.productOverlayGroup.clear();
+
+      modA.object.position.copy(this.implants.pulseNode.position);
+      modA.object.rotation.copy(this.implants.pulseNode.rotation);
+      this.productOverlayGroup.add(modA.object);
+
+      modB.object.position.copy(this.implants.doseCore.position);
+      modB.object.rotation.copy(this.implants.doseCore.rotation);
+      this.productOverlayGroup.add(modB.object);
+
+      this.productGlbLoaded = true;
+      this.assetState = {
+        ...this.assetState,
+        productGlbLoaded: true,
+        loading: false,
+        message: 'Loaded Module A & B Product GLBs.',
+        error: null,
+      };
+    } catch {
+      this.assetState = {
+        ...this.assetState,
+        productGlbLoaded: false,
+        loading: false,
+        message: 'Using high-detail procedural titanium implants.',
+        error: null,
+      };
+    } finally {
+      this.productGlbLoading = false;
+      this.callbacks.onAssetState({ ...this.assetState });
+    }
+  }
+
   public async setHeartModel(key: HeartModelKey) {
     if (key === 'custom') return;
+
+    if (key === 'circulatory-overlay') {
+      await this.loadCirculatoryGlbOverlay();
+      return;
+    }
+
+    const labelMap: Record<Exclude<HeartModelKey, 'custom' | 'circulatory-overlay'>, string> = {
+      'anatomical-heart': 'anatomical-human-heart.glb',
+      'beating-heart': 'Beating heart.glb (17.4 MB)',
+      'alternate-heart': 'human_heart_3d_model.glb',
+      'skeleton-overlay': 'overview-skeleton.glb',
+      'upper-limb': 'upper-limb.glb',
+    };
+
     this.assetState = {
       ...this.assetState,
       loading: true,
       error: null,
-      message:
-        key === 'anatomical-heart'
-          ? 'Loading anatomical-human-heart.glb...'
-          : key === 'alternate-heart'
-            ? 'Loading human_heart_3d_model.glb...'
-            : key === 'skeleton-overlay'
-              ? 'Loading overview-skeleton.glb...'
-              : 'Loading upper-limb.glb...',
+      message: `Loading ${labelMap[key]}...`,
     };
     this.callbacks.onAssetState({ ...this.assetState });
 
     const repoPath =
       key === 'anatomical-heart'
         ? MODEL_PATHS.primaryHeart
-        : key === 'alternate-heart'
-          ? MODEL_PATHS.alternateHeart
-          : key === 'skeleton-overlay'
-            ? MODEL_PATHS.skeleton
-            : MODEL_PATHS.upperLimb;
+        : key === 'beating-heart'
+          ? MODEL_PATHS.beatingHeart
+          : key === 'alternate-heart'
+            ? MODEL_PATHS.alternateHeart
+            : key === 'skeleton-overlay'
+              ? MODEL_PATHS.skeleton
+              : MODEL_PATHS.upperLimb;
+
+    const isHeartSwap =
+      key === 'anatomical-heart' || key === 'beating-heart' || key === 'alternate-heart';
 
     try {
-      let model = this.modelCache.get(key);
-      let source: AssetLoadState['heartSource'] = 'proxy';
-
-      if (!model) {
-        const result = await this.fetchAndNormalizeGltf(repoPath, 1.55);
-        model = result.object;
-        source = result.source;
-        this.modelCache.set(key, model);
+      let cached = this.modelCache.get(key);
+      if (!cached) {
+        const result = await this.fetchAndNormalizeGltf(repoPath, 1.55, false);
+        cached = result;
+        this.modelCache.set(key, cached);
       }
 
-      if (key === 'anatomical-heart' || key === 'alternate-heart') {
-        this.mountHeartObject(model);
+      if (isHeartSwap) {
+        this.mountHeartObject(cached.object, cached.animations);
         this.assetState = {
           ...this.assetState,
-          heartSource: source,
-          heartName:
-            key === 'anatomical-heart'
-              ? 'anatomical-human-heart.glb'
-              : 'human_heart_3d_model.glb',
+          heartSource: cached.source,
+          heartName: labelMap[key],
           loading: false,
-          message: 'GLB model loaded and normalized.',
+          message:
+            cached.animations.length > 0
+              ? `Loaded animated ${labelMap[key]}.`
+              : `${labelMap[key]} loaded.`,
           error: null,
         };
       } else {
@@ -421,23 +582,23 @@ export class VitaPulseSceneController {
       }
       this.callbacks.onAssetState({ ...this.assetState });
     } catch {
-      // Graceful procedural anatomical fallback (zero broken scene!)
-      if (key === 'anatomical-heart' || key === 'alternate-heart') {
+      if (isHeartSwap) {
         const fallback = buildProceduralHeartFallback(
           this.textures,
           key === 'alternate-heart' ? 'alternate' : 'primary'
         );
-        this.mountHeartObject(fallback);
+        this.mountHeartObject(fallback, []);
         this.assetState = {
           ...this.assetState,
           heartSource: 'procedural',
           heartName:
             key === 'alternate-heart'
               ? 'Alternate Heart (Procedural)'
-              : 'Anatomical Heart (Procedural)',
+              : key === 'beating-heart'
+                ? 'Beating Heart (Procedural)'
+                : 'Anatomical Heart (Procedural)',
           loading: false,
-          message:
-            'Using high-detail procedural heart fallback (remote asset unavailable or placeholder).',
+          message: 'Using procedural heart fallback (remote asset unavailable).',
           error: null,
         };
       } else if (key === 'skeleton-overlay') {
@@ -476,12 +637,12 @@ export class VitaPulseSceneController {
     this.callbacks.onAssetState({ ...this.assetState });
 
     const buffer = await file.arrayBuffer();
-    const gltf = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
+    const gltf = await new Promise<GLTF>((resolve, reject) => {
       this.gltfLoader.parse(buffer, '', resolve, reject);
     });
 
     const normalized = this.normalizeObject(gltf.scene, 1.55);
-    this.mountHeartObject(normalized);
+    this.mountHeartObject(normalized, gltf.animations ?? []);
     this.assetState = {
       ...this.assetState,
       heartSource: 'custom',
@@ -495,15 +656,17 @@ export class VitaPulseSceneController {
 
   private async fetchAndNormalizeGltf(
     repoPath: string,
-    targetSize: number
-  ): Promise<{ object: THREE.Group; source: 'proxy' | 'cdn' }> {
+    targetSize: number,
+    isLarge: boolean
+  ): Promise<CachedGltf> {
     const urls = getAssetCandidateUrls(repoPath);
+    const timeoutMs = isLarge ? 26_000 : 18_000;
 
     for (let i = 0; i < urls.length; i++) {
       const url = urls[i];
       try {
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 14_000);
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
         const resp = await fetch(url, { signal: controller.signal });
         clearTimeout(timer);
         if (!resp.ok) continue;
@@ -513,11 +676,15 @@ export class VitaPulseSceneController {
           throw new Error('Asset is an empty placeholder file.');
         }
 
-        const gltf = await new Promise<{ scene: THREE.Group }>((resolve, reject) => {
+        const gltf = await new Promise<GLTF>((resolve, reject) => {
           this.gltfLoader.parse(buf, '', resolve, reject);
         });
         const normalized = this.normalizeObject(gltf.scene, targetSize);
-        return { object: normalized, source: i === 0 ? 'proxy' : 'cdn' };
+        return {
+          object: normalized,
+          animations: gltf.animations ?? [],
+          source: i === 0 ? 'proxy' : 'cdn',
+        };
       } catch {
         // Try next candidate URL
       }
@@ -550,12 +717,23 @@ export class VitaPulseSceneController {
     return wrapper;
   }
 
-  private mountHeartObject(obj: THREE.Object3D) {
+  private mountHeartObject(obj: THREE.Object3D, animations: THREE.AnimationClip[]) {
+    if (this.heartMixer) {
+      this.heartMixer.stopAllAction();
+      this.heartMixer = null;
+    }
     if (this.activeHeartObject) {
       this.heartPivot.remove(this.activeHeartObject);
     }
     this.activeHeartObject = obj;
     this.heartPivot.add(obj);
+
+    if (animations.length > 0) {
+      this.heartMixer = new THREE.AnimationMixer(obj);
+      const clip = animations[0];
+      const action = this.heartMixer.clipAction(clip);
+      action.play();
+    }
   }
 
   private handleResize() {
@@ -593,36 +771,85 @@ export class VitaPulseSceneController {
     const now = performance.now();
     const dt = Math.min((now - this.lastTime) / 1000, 0.1);
     this.lastTime = now;
-    this.elapsed += dt;
-
     const s = this.state;
+    const simDt = dt * (s.playing ? s.speed : 0.35);
+    this.elapsed += simDt;
+
+    if (this.heartMixer) {
+      this.heartMixer.update(dt * (s.playing ? s.speed : 0));
+    }
+
     const isMicroMode = s.tab === 'deployment' && s.deploymentMode === 'layer5';
     const isLayer1 = s.tab === 'deployment' && s.deploymentMode === 'layer1';
     const isRefill = s.tab === 'refilling';
+    const isLayers2to4 = s.tab === 'deployment' && s.deploymentMode === 'layers2to4';
 
-    // Subtle physiologic cardiac systole/diastole pulse (~72 bpm, faster during acute detection)
-    const bpm = s.tab === 'detection' && s.timeline > 0.25 ? 112 : 72;
+    // Unified timeline normalized sub-phases
+    const detectSpan = TIMELINE_CHAPTERS.detection.end - TIMELINE_CHAPTERS.detection.start;
+    const detectPhase = THREE.MathUtils.clamp(
+      (s.timeline - TIMELINE_CHAPTERS.detection.start) / detectSpan,
+      0,
+      1
+    );
+
+    const transitSpan = TIMELINE_CHAPTERS.deploymentMicro.start - TIMELINE_CHAPTERS.deployment.start;
+    const transitProgress = THREE.MathUtils.clamp(
+      (s.timeline - TIMELINE_CHAPTERS.deployment.start) / transitSpan,
+      0,
+      1
+    );
+
+    const microSpan = TIMELINE_CHAPTERS.deploymentMicro.end - TIMELINE_CHAPTERS.deploymentMicro.start;
+    const microPhase = THREE.MathUtils.clamp(
+      (s.timeline - TIMELINE_CHAPTERS.deploymentMicro.start) / microSpan,
+      0,
+      1
+    );
+
+    const refillSpan = TIMELINE_CHAPTERS.refilling.end - TIMELINE_CHAPTERS.refilling.start;
+    const refillGlobal = THREE.MathUtils.clamp(
+      (s.timeline - TIMELINE_CHAPTERS.refilling.start) / refillSpan,
+      0,
+      1
+    );
+    const refillStepProgress = (refillGlobal * 4) % 1;
+
+    // Subtle physiologic cardiac systole/diastole pulse (~72 bpm, elevated during acute detection)
+    const bpm = s.tab === 'detection' && detectPhase > 0.25 ? 112 : 72;
     const beatPhase = (this.elapsed * (bpm / 60)) % 1;
     const beatBump =
       Math.exp(-Math.pow((beatPhase - 0.12) / 0.05, 2)) * 0.032 +
       Math.exp(-Math.pow((beatPhase - 0.28) / 0.07, 2)) * 0.016;
-    this.heartPivot.scale.setScalar(1 + beatBump);
+    this.heartPivot.scale.setScalar(this.heartMixer ? 1 + beatBump * 0.25 : 1 + beatBump);
 
-    // Toggle macro anatomy vs Layer 5 split-vessel cross-section
-    this.heartPivot.visible = !isMicroMode && !isLayer1;
-    this.implants.root.visible = !isMicroMode && !isLayer1;
+    // Strictly opaque exterior in Mode 1 — ZERO X-ray bleed
+    const hideInterior = isMicroMode || isLayer1;
+    this.heartPivot.visible = !hideInterior;
+    this.implants.root.visible = !hideInterior;
     this.splitVessel.root.visible = isMicroMode;
 
-    // Layer 5 update
+    // Swap procedural implant shells vs real Module A/B Product GLBs cleanly
+    const useProductGlb = s.showProductGlbs && this.productGlbLoaded && !s.showImplantCutaway && !isRefill;
+    this.implants.pulseNode.visible = !useProductGlb;
+    this.implants.doseCore.visible = !useProductGlb;
+    this.productOverlayGroup.visible = useProductGlb;
+
+    // CirculatorySystem.glb overlay visibility
+    const showRealCirc = s.showCirculatoryGlb && this.circulatoryGlbLoaded && !hideInterior;
+    this.circulatoryOverlayGroup.visible = showRealCirc;
+
+    // Layer 5 split-vessel micro cross-section update
     let clotDissolution = s.clotDissolution;
     let shearStressPa = s.shearStressPa;
+    let washoutPct = s.washoutPct;
     if (isMicroMode) {
       const m = this.splitVessel.update({
         elapsed: this.elapsed,
-        timeline: s.timeline,
+        phase: microPhase,
       });
       clotDissolution = m.clotDissolution;
       shearStressPa = m.shearStressPa;
+      washoutPct = m.washoutPct;
     }
 
     // Refilling 4-step walkthrough update
@@ -630,39 +857,46 @@ export class VitaPulseSceneController {
       elapsed: this.elapsed,
       visible: isRefill,
       step: s.refillStep,
-      stepProgress: s.timeline,
+      stepProgress: refillStepProgress,
     });
 
     // Implants update
     const fillLevel =
       refillResult.fillLevelOverride !== null
         ? refillResult.fillLevelOverride
-        : isMicroMode || (s.tab === 'deployment' && s.timeline > 0.5)
-          ? THREE.MathUtils.lerp(1.0, 0.24, Math.min(1, s.timeline * 1.15))
+        : isMicroMode || isLayers2to4
+          ? THREE.MathUtils.lerp(1.0, 0.22, Math.min(1, transitProgress * 0.65 + microPhase * 0.35))
           : 1.0;
 
     this.implants.update({
       elapsed: this.elapsed,
       cutaway: s.showImplantCutaway || isRefill,
       fillLevel,
-      rfStrength: s.tab === 'detection' ? Math.max(0.25, s.timeline) : s.tab === 'refilling' && s.refillStep === 4 ? 0.7 : 0,
-      locked: s.doseCoreLocked || (isMicroMode && clotDissolution > 0.85),
-      alertLevel: s.tab === 'detection' ? s.timeline : 0,
+      rfStrength:
+        s.tab === 'detection'
+          ? Math.max(0.25, detectPhase)
+          : isRefill && s.refillStep === 4
+            ? 0.85
+            : 0,
+      locked: s.doseCoreLocked || (isMicroMode && clotDissolution > 0.86),
+      alertLevel: s.tab === 'detection' ? detectPhase : 0,
       septumSealGlow: refillResult.septumSealGlow,
     });
 
-    // Anatomy overlays update
-    this.anatomy.update({
+    // Anatomy overlays + 12-stage A-to-Z drug transit ribbon update
+    const anatResult = this.anatomy.update({
       elapsed: this.elapsed,
       layer1Opaque: isLayer1,
-      showCutaway: !isMicroMode && !isLayer1,
-      showSkeleton: s.showSkeleton && !isMicroMode,
-      showUpperLimb: s.showUpperLimb && !isMicroMode,
-      plaqueSeverity: s.tab === 'detection' ? Math.max(0.18, s.timeline) : 0,
-      medicineFlow: s.tab === 'deployment' && s.deploymentMode === 'layers2to4' ? 1.0 : 0.0,
+      showCutaway: !hideInterior,
+      showSkeleton: s.showSkeleton && !hideInterior,
+      showUpperLimb: s.showUpperLimb && !hideInterior,
+      showProceduralVessels: !showRealCirc,
+      plaqueSeverity: s.tab === 'detection' ? Math.max(0.18, detectPhase) : 0,
+      medicineFlow: isLayers2to4 ? 1.0 : 0.0,
+      transitProgress,
     });
 
-    // Automated live cinematic camera choreography when "Cinematic View" is active
+    // Automated live cinematic camera choreography when Cutscene View is active
     if (s.cinematicActive) {
       this.cameraTransitionActive = false;
       const t = this.elapsed * 0.42;
@@ -698,8 +932,13 @@ export class VitaPulseSceneController {
     if (this.calloutAccum >= 0.05) {
       this.calloutAccum = 0;
       this.emitCallouts();
-      if (isMicroMode) {
-        this.callbacks.onMetrics({ clotDissolution, shearStressPa });
+      if (isMicroMode || isLayers2to4) {
+        this.callbacks.onMetrics({
+          clotDissolution,
+          shearStressPa,
+          washoutPct,
+          transitStageIndex: anatResult.transitStageIndex,
+        });
       }
     }
 
@@ -751,6 +990,10 @@ export class VitaPulseSceneController {
     this.controls.dispose();
     this.renderer.domElement.removeEventListener('webglcontextlost', this.onCanvasContextLost);
     this.renderer.domElement.removeEventListener('webglcontextrestored', this.onCanvasContextRestored);
+    if (this.heartMixer) {
+      this.heartMixer.stopAllAction();
+      this.heartMixer = null;
+    }
     this.implants.dispose();
     this.anatomy.dispose();
     this.splitVessel.dispose();

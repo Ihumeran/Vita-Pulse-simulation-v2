@@ -1,29 +1,73 @@
 import type { CameraPreset, CinematicSceneId, HospitalNode } from '../types/simulation';
 
-export const GITHUB_CDN_BRANCH_BASE =
-  'https://cdn.jsdelivr.net/gh/Ihumeran/Vita-Pulse-simulation-v2@vita-pulse-files/';
+export const GITHUB_CDN_MAIN_BASE =
+  'https://cdn.jsdelivr.net/gh/Ihumeran/Vita-Pulse-simulation-v2@13f10198a4ecda860d57772782f8ce680045d24c/';
 
-export const GITHUB_CDN_SHA_BASE =
-  'https://cdn.jsdelivr.net/gh/Ihumeran/Vita-Pulse-simulation-v2@0d5f7dfe497f97850e3af483a9e21880472d4e92/';
+export const GITHUB_CDN_FILES_BASE =
+  'https://cdn.jsdelivr.net/gh/Ihumeran/Vita-Pulse-simulation-v2@b4722f1599d35c7187294c60daf2f6eaff78d9f8/';
 
 export function encodeRepoPath(repoPath: string): string {
   return repoPath.split('/').map(encodeURIComponent).join('/');
 }
 
+const MAIN_MIRRORS: Record<string, string> = {
+  '3D/Beating heart.glb': 'Beating heart.glb',
+  '3D/CirculatorySystem.glb': 'CirculatorySystem.glb',
+  '3D/Module A- Actual Product.glb': 'Module A- Actual Product.glb',
+  '3D/Module B- Actual Product.glb': 'Module B- Actual Product.glb',
+};
+
 export function getAssetCandidateUrls(repoPath: string): string[] {
-  const encoded = encodeRepoPath(repoPath);
-  return [
-    `/api/asset?path=${encodeURIComponent(repoPath)}`,
-    `${GITHUB_CDN_SHA_BASE}${encoded}`,
-    `${GITHUB_CDN_BRANCH_BASE}${encoded}`,
-  ];
+  const urls: string[] = [`/api/asset?path=${encodeURIComponent(repoPath)}`];
+  if (MAIN_MIRRORS[repoPath]) {
+    urls.push(`${GITHUB_CDN_MAIN_BASE}${encodeRepoPath(MAIN_MIRRORS[repoPath])}`);
+  }
+  urls.push(`${GITHUB_CDN_FILES_BASE}${encodeRepoPath(repoPath)}`);
+  return urls;
 }
 
 export const MODEL_PATHS = {
+  beatingHeart: '3D/Beating heart.glb',
+  circulatorySystem: '3D/CirculatorySystem.glb',
+  moduleAProduct: '3D/Module A- Actual Product.glb',
+  moduleBProduct: '3D/Module B- Actual Product.glb',
   primaryHeart: '3D/anatomical-human-heart.glb',
   alternateHeart: '3D/human_heart_3d_model.glb',
   skeleton: '3D/overview-skeleton.glb',
   upperLimb: '3D/upper-limb.glb',
+} as const;
+
+/**
+ * Exact 12-stage A-to-Z circulatory drug transit sequence matching physiological hemodynamics.
+ */
+export interface TransitStageDef {
+  index: number;
+  label: string;
+  short: string;
+  phase: 'entry' | 'pulmonary' | 'systemic' | 'lysis' | 'washout';
+}
+
+export const TRANSIT_STAGES: TransitStageDef[] = [
+  { index: 0, label: 'Subclavian / SVC Entry', short: 'SVC Entry', phase: 'entry' },
+  { index: 1, label: 'Right Atrium', short: 'RA', phase: 'entry' },
+  { index: 2, label: 'Right Ventricle', short: 'RV', phase: 'entry' },
+  { index: 3, label: 'Pulmonary Arteries', short: 'Pulm Art', phase: 'pulmonary' },
+  { index: 4, label: 'Lungs (Capillary Bed)', short: 'Lungs', phase: 'pulmonary' },
+  { index: 5, label: 'Pulmonary Veins', short: 'Pulm Vein', phase: 'pulmonary' },
+  { index: 6, label: 'Left Atrium', short: 'LA', phase: 'systemic' },
+  { index: 7, label: 'Left Ventricle', short: 'LV', phase: 'systemic' },
+  { index: 8, label: 'Ascending Aorta', short: 'Aorta', phase: 'systemic' },
+  { index: 9, label: 'Coronary Arteries (LAD)', short: 'Coronary', phase: 'systemic' },
+  { index: 10, label: 'Shear-Gated Clot Lysis', short: 'Clot Lysis', phase: 'lysis' },
+  { index: 11, label: 'Clearance / Washout', short: 'Washout', phase: 'washout' },
+];
+
+// Unified A-to-Z Timeline chapter ranges (single source of truth across tabs)
+export const TIMELINE_CHAPTERS = {
+  detection: { start: 0.0, end: 0.24, defaultPos: 0.14 },
+  deployment: { start: 0.24, end: 0.8, defaultPos: 0.34 },
+  deploymentMicro: { start: 0.56, end: 0.8, defaultPos: 0.6 },
+  refilling: { start: 0.8, end: 1.0, defaultPos: 0.82 },
 } as const;
 
 export interface ReferenceDocItem {
@@ -163,14 +207,16 @@ export const CINEMATIC_SCENES: Record<
   plaque_rupture: {
     id: 'plaque_rupture',
     title: 'Plaque Rupture & Thrombus',
-    subtitle: 'Fibrous cap tear triggers acute stenosis, elevated wall shear stress, and ST-segment elevation.',
+    subtitle:
+      'Fibrous cap tear triggers acute stenosis, elevated wall shear stress, and ST-segment elevation.',
     durationLabel: '6s loop',
     targetTab: 'detection',
   },
   nanocarrier_clearance: {
     id: 'nanocarrier_clearance',
     title: 'Shear-Activated Clearance',
-    subtitle: 'Nanocarriers stay sealed in cyan laminar flow and release exclusively across the amber high-shear clot zone.',
+    subtitle:
+      'Nanocarriers stay sealed in cyan laminar flow, burst at the amber high-shear clot zone, and wash out downstream.',
     durationLabel: '6s loop',
     targetTab: 'deployment',
     targetMode: 'layer5',
@@ -178,7 +224,8 @@ export const CINEMATIC_SCENES: Record<
   hospital_dispatch: {
     id: 'hospital_dispatch',
     title: 'Atomic Dispatch Sync',
-    subtitle: 'HELIOS-AI Deterministic Consensus Gate locks one nearest cath-lab and transitions peer hospitals to CLAIMED.',
+    subtitle:
+      'HELIOS-AI Deterministic Consensus Gate locks one nearest cath-lab and transitions peer hospitals to CLAIMED.',
     durationLabel: '6s loop',
     targetTab: 'detection',
   },
@@ -188,43 +235,43 @@ export const CAMERA_PRESETS: Record<string, CameraPreset> = {
   detectionOverview: {
     id: 'detectionOverview',
     label: 'Clinical Front',
-    position: [0.3, 0.45, 5.2],
-    target: [0.15, 0.1, 0.0],
+    position: [0.28, 0.48, 5.2],
+    target: [0.15, 0.14, 0.0],
   },
   detectionPocket: {
     id: 'detectionPocket',
     label: 'Pocket Close-Up',
-    position: [1.55, 1.3, 2.35],
-    target: [0.9, 1.05, 0.55],
+    position: [1.58, 1.32, 2.38],
+    target: [0.92, 1.08, 0.56],
   },
   detectionPlaque: {
     id: 'detectionPlaque',
     label: 'Coronary Focus',
-    position: [-0.95, 0.15, 2.3],
-    target: [-0.15, -0.05, 0.35],
+    position: [-0.92, 0.14, 2.28],
+    target: [-0.08, -0.04, 0.36],
   },
   layer1: {
     id: 'layer1',
     label: 'Layer 1 Exterior',
-    position: [0.3, 0.55, 6.2],
-    target: [0.0, 0.25, 0.0],
+    position: [0.25, 0.55, 6.1],
+    target: [0.05, 0.28, 0.0],
   },
   layers2to4: {
     id: 'layers2to4',
-    label: 'Cutaway & SVC Path',
-    position: [1.15, 0.72, 4.35],
-    target: [0.32, 0.36, 0.15],
+    label: 'A-to-Z Transit',
+    position: [0.92, 0.65, 4.95],
+    target: [0.18, 0.32, 0.12],
   },
   layer5: {
     id: 'layer5',
     label: 'Split-Vessel Micro',
-    position: [0.0, 0.55, 3.85],
+    position: [0.0, 0.58, 3.92],
     target: [0.0, 0.0, 0.0],
   },
   refilling: {
     id: 'refilling',
     label: 'Septum Port Macro',
-    position: [1.28, 1.62, 2.18],
-    target: [0.98, 1.08, 0.56],
+    position: [1.3, 1.56, 2.15],
+    target: [1.0, 1.05, 0.56],
   },
 };

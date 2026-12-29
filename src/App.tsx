@@ -9,7 +9,11 @@ import { DispatchPanel } from './components/DispatchPanel';
 import { ReferenceDrawer } from './components/ReferenceDrawer';
 import { CinematicOverlay } from './components/CinematicOverlay';
 import { BottomDock } from './components/BottomDock';
-import { CINEMATIC_SCENES, INITIAL_HOSPITALS } from './data/assets';
+import {
+  CINEMATIC_SCENES,
+  INITIAL_HOSPITALS,
+  TIMELINE_CHAPTERS,
+} from './data/assets';
 import type {
   AssetLoadState,
   CinematicSceneId,
@@ -23,28 +27,113 @@ import type {
 const INITIAL_STATE: SimulationState = {
   tab: 'detection',
   deploymentMode: 'layers2to4',
-  timeline: 0.36,
+  timeline: 0.1,
   playing: true,
   speed: 1,
   refillStep: 1,
   showLabels: true,
   showSkeleton: true,
   showUpperLimb: false,
+  showCirculatoryGlb: false,
   showImplantCutaway: false,
+  showProductGlbs: false,
   cinematicActive: false,
   cinematicScene: 'plaque_rupture',
   activeHeartModel: 'anatomical-heart',
   hospitals: INITIAL_HOSPITALS,
-  consensusScore: 0.42,
+  consensusScore: 0.36,
   alertState: 'monitoring',
   bystanderAlertSent: false,
   doseCoreLocked: false,
   clotDissolution: 0,
+  washoutPct: 0,
+  transitStageIndex: 0,
   shearStressPa: 7.2,
   pressureMmHg: 118,
   telemetryRssiDbm: -64,
   septumSealPct: 100,
+  recalibrated: false,
 };
+
+function deriveStateFromTimeline(prev: SimulationState, nextT: number): SimulationState {
+  let tab = prev.tab;
+  let deploymentMode = prev.deploymentMode;
+  let refillStep = prev.refillStep;
+  let consensusScore = prev.consensusScore;
+  let alertState = prev.alertState;
+  let hospitals = prev.hospitals;
+  let shearStressPa = prev.shearStressPa;
+  let doseCoreLocked = prev.doseCoreLocked;
+  let recalibrated = prev.recalibrated;
+
+  if (nextT < TIMELINE_CHAPTERS.detection.end) {
+    tab = 'detection';
+    const detectPhase = Math.max(
+      0,
+      Math.min(1, nextT / TIMELINE_CHAPTERS.detection.end)
+    );
+    consensusScore = Math.min(1, Math.max(0.08, (detectPhase - 0.05) / 0.7));
+    shearStressPa = 2.4 + consensusScore * 16.2;
+
+    const hasClaimed = prev.hospitals.some((h) => h.status === 'claimed');
+    if (consensusScore >= 0.88 && !hasClaimed) {
+      const winnerId = prev.hospitals[0].id;
+      hospitals = prev.hospitals.map((h) =>
+        h.id === winnerId
+          ? { ...h, status: 'claimed', lockCode: 'LOCK-A74F' }
+          : { ...h, status: 'locked', lockCode: null }
+      );
+      alertState = 'dispatched';
+    } else if (hasClaimed) {
+      alertState = 'dispatched';
+    } else if (consensusScore >= 0.72) {
+      alertState = 'consensus';
+    } else if (consensusScore >= 0.22) {
+      alertState = 'monitoring';
+    } else {
+      alertState = 'normal';
+    }
+    recalibrated = false;
+  } else if (nextT < TIMELINE_CHAPTERS.deploymentMicro.start) {
+    tab = 'deployment';
+    // Preserve Mode 1 only if the user explicitly clicked it; otherwise auto-show Mode 2 transit
+    if (prev.tab !== 'deployment' || prev.deploymentMode !== 'layer1') {
+      deploymentMode = 'layers2to4';
+    }
+    doseCoreLocked = false;
+    recalibrated = false;
+  } else if (nextT < TIMELINE_CHAPTERS.refilling.start) {
+    tab = 'deployment';
+    if (prev.tab !== 'deployment' || prev.deploymentMode !== 'layer1') {
+      deploymentMode = 'layer5';
+    }
+    recalibrated = false;
+  } else {
+    tab = 'refilling';
+    const refillSpan = TIMELINE_CHAPTERS.refilling.end - TIMELINE_CHAPTERS.refilling.start;
+    const refillProgress = Math.max(
+      0,
+      Math.min(0.999, (nextT - TIMELINE_CHAPTERS.refilling.start) / refillSpan)
+    );
+    refillStep = (Math.floor(refillProgress * 4) + 1) as RefillStep;
+    doseCoreLocked = refillStep < 4;
+    recalibrated = refillStep === 4 && refillProgress > 0.88;
+  }
+
+  return {
+    ...prev,
+    timeline: nextT,
+    tab,
+    deploymentMode,
+    refillStep,
+    consensusScore,
+    alertState,
+    hospitals,
+    shearStressPa,
+    doseCoreLocked,
+    recalibrated,
+  };
+}
 
 export function App() {
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
@@ -54,6 +143,8 @@ export function App() {
   const [assetState, setAssetState] = useState<AssetLoadState>({
     heartSource: 'procedural',
     heartName: 'Loading...',
+    productGlbLoaded: false,
+    circulatoryGlbStatus: 'idle',
     skeletonStatus: 'procedural',
     limbStatus: 'hidden',
     loading: true,
@@ -68,7 +159,6 @@ export function App() {
   const [dragActive, setDragActive] = useState(false);
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
 
-  // Mount Three.js controller once inside dedicated isolated div
   useEffect(() => {
     const mount = canvasMountRef.current;
     if (!mount) return;
@@ -76,11 +166,13 @@ export function App() {
     const controller = new VitaPulseSceneController(mount, INITIAL_STATE, {
       onAssetState: (st) => setAssetState(st),
       onCallouts: (items) => setCallouts(items),
-      onMetrics: ({ clotDissolution, shearStressPa }) => {
+      onMetrics: ({ clotDissolution, shearStressPa, washoutPct, transitStageIndex }) => {
         setSim((prev) => ({
           ...prev,
           clotDissolution,
           shearStressPa,
+          washoutPct,
+          transitStageIndex,
           doseCoreLocked: clotDissolution > 0.88 ? true : prev.doseCoreLocked,
         }));
       },
@@ -94,12 +186,10 @@ export function App() {
     };
   }, []);
 
-  // Push latest React state into Three.js controller without tearing down canvas
   useEffect(() => {
     controllerRef.current?.updateState(sim);
   }, [sim]);
 
-  // Keyboard shortcut: H to collapse/expand bottom control dock
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
@@ -114,7 +204,7 @@ export function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, []);
 
-  // Smooth timeline progression loop (independent of 3D frame rate)
+  // Unified shared A-to-Z timeline progression loop (0..1 across all 3 tabs)
   useEffect(() => {
     if (!sim.playing) return;
     let last = performance.now();
@@ -124,81 +214,82 @@ export function App() {
       last = now;
 
       setSim((prev) => {
-        const rate = prev.tab === 'refilling' ? 0.14 : prev.tab === 'detection' ? 0.085 : 0.095;
-        let nextT = prev.timeline + dt * rate * prev.speed;
-        let nextRefillStep = prev.refillStep;
-
+        // Full A-to-Z story takes ~48 seconds at 1x speed
+        let nextT = prev.timeline + dt * 0.022 * prev.speed;
         if (nextT >= 1) {
-          if (prev.tab === 'refilling') {
-            nextT = 0;
-            nextRefillStep = (prev.refillStep === 4 ? 1 : prev.refillStep + 1) as RefillStep;
-          } else {
-            nextT = 0;
-          }
+          nextT = 0;
+          return deriveStateFromTimeline(
+            {
+              ...prev,
+              hospitals: INITIAL_HOSPITALS,
+              alertState: 'normal',
+              bystanderAlertSent: false,
+              clotDissolution: 0,
+              washoutPct: 0,
+              doseCoreLocked: false,
+              recalibrated: false,
+            },
+            nextT
+          );
         }
-
-        // Derive physiologic consensus & atomic dispatch state during Detection
-        let consensusScore = prev.consensusScore;
-        let alertState = prev.alertState;
-        let hospitals = prev.hospitals;
-        let shearStressPa = prev.shearStressPa;
-
-        if (prev.tab === 'detection') {
-          consensusScore = Math.min(1, Math.max(0.08, (nextT - 0.05) / 0.65));
-          shearStressPa = 2.4 + consensusScore * 16.2;
-
-          const hasClaimed = prev.hospitals.some((h) => h.status === 'claimed');
-          if (consensusScore >= 0.88 && !hasClaimed) {
-            // Automatic atomic lock to nearest ready hospital
-            const winnerId = prev.hospitals[0].id;
-            hospitals = prev.hospitals.map((h) =>
-              h.id === winnerId
-                ? { ...h, status: 'claimed', lockCode: 'LOCK-A74F' }
-                : { ...h, status: 'locked', lockCode: null }
-            );
-            alertState = 'dispatched';
-          } else if (hasClaimed) {
-            alertState = 'dispatched';
-          } else if (consensusScore >= 0.72) {
-            alertState = 'consensus';
-          } else if (consensusScore >= 0.22) {
-            alertState = 'monitoring';
-          } else {
-            alertState = 'normal';
-          }
-        }
-
-        return {
-          ...prev,
-          timeline: nextT,
-          refillStep: nextRefillStep,
-          consensusScore,
-          alertState,
-          hospitals,
-          shearStressPa,
-        };
+        return deriveStateFromTimeline(prev, nextT);
       });
     }, 60);
 
     return () => window.clearInterval(timer);
-  }, [sim.playing, sim.tab]);
+  }, [sim.playing]);
 
   const handleSelectTab = (tab: SimulationTab) => {
-    setSim((prev) => ({
-      ...prev,
-      tab,
-      timeline: tab === 'refilling' ? 0.15 : tab === 'detection' ? 0.2 : 0.05,
-      cinematicActive: false,
-      doseCoreLocked: false,
-    }));
+    setSim((prev) => {
+      const nextT = TIMELINE_CHAPTERS[tab].defaultPos;
+      const base: SimulationState = {
+        ...prev,
+        tab,
+        deploymentMode:
+          tab === 'deployment' && prev.deploymentMode === 'layer1'
+            ? 'layers2to4'
+            : tab === 'deployment'
+              ? 'layers2to4'
+              : prev.deploymentMode,
+        cinematicActive: false,
+      };
+      return deriveStateFromTimeline(base, nextT);
+    });
   };
 
   const handleSelectDeploymentMode = (mode: DeploymentMode) => {
+    setSim((prev) => {
+      if (mode === 'layer1') {
+        return {
+          ...prev,
+          tab: 'deployment',
+          deploymentMode: 'layer1',
+          timeline: TIMELINE_CHAPTERS.deployment.defaultPos,
+        };
+      }
+      const nextT =
+        mode === 'layer5'
+          ? TIMELINE_CHAPTERS.deploymentMicro.defaultPos
+          : TIMELINE_CHAPTERS.deployment.defaultPos;
+      return deriveStateFromTimeline(
+        {
+          ...prev,
+          tab: 'deployment',
+          deploymentMode: mode,
+          doseCoreLocked: false,
+        },
+        nextT
+      );
+    });
+  };
+
+  const handleSelectRefillStep = (step: RefillStep) => {
+    const span = TIMELINE_CHAPTERS.refilling.end - TIMELINE_CHAPTERS.refilling.start;
+    const pos = TIMELINE_CHAPTERS.refilling.start + ((step - 1 + 0.15) / 4) * span;
     setSim((prev) => ({
-      ...prev,
-      deploymentMode: mode,
-      timeline: mode === 'layer5' ? 0.06 : prev.timeline,
-      doseCoreLocked: false,
+      ...deriveStateFromTimeline({ ...prev, tab: 'refilling' }, pos),
+      refillStep: step,
+      playing: true,
     }));
   };
 
@@ -221,7 +312,7 @@ export function App() {
       alertState: 'monitoring',
       hospitals: INITIAL_HOSPITALS,
       bystanderAlertSent: false,
-      timeline: 0.12,
+      timeline: 0.06,
     }));
   }, []);
 
@@ -231,6 +322,7 @@ export function App() {
       activeHeartModel: key,
       showSkeleton: key === 'skeleton-overlay' ? true : prev.showSkeleton,
       showUpperLimb: key === 'upper-limb' ? true : prev.showUpperLimb,
+      showCirculatoryGlb: key === 'circulatory-overlay' ? true : prev.showCirculatoryGlb,
     }));
     await controllerRef.current?.setHeartModel(key);
   };
@@ -250,13 +342,21 @@ export function App() {
 
   const handleSelectCinematicScene = (id: CinematicSceneId) => {
     const sc = CINEMATIC_SCENES[id];
+    const nextT =
+      id === 'nanocarrier_clearance'
+        ? TIMELINE_CHAPTERS.deploymentMicro.defaultPos
+        : TIMELINE_CHAPTERS.detection.defaultPos;
     setSim((prev) => ({
-      ...prev,
+      ...deriveStateFromTimeline(
+        {
+          ...prev,
+          tab: sc.targetTab,
+          deploymentMode: sc.targetMode ?? prev.deploymentMode,
+        },
+        nextT
+      ),
       cinematicActive: true,
       cinematicScene: id,
-      tab: sc.targetTab,
-      deploymentMode: sc.targetMode ?? prev.deploymentMode,
-      timeline: id === 'nanocarrier_clearance' ? 0.12 : 0.45,
       playing: true,
     }));
   };
@@ -267,6 +367,12 @@ export function App() {
     const file = e.dataTransfer.files?.[0];
     if (file) void handleUploadFile(file);
   };
+
+  // Normalized 0..1 sub-timeline for WaveformPanel during Detection chapter
+  const detectPhase = Math.max(
+    0,
+    Math.min(1, sim.timeline / TIMELINE_CHAPTERS.detection.end)
+  );
 
   return (
     <div
@@ -301,7 +407,9 @@ export function App() {
               return (
                 <div
                   key={c.id}
-                  style={{ transform: `translate(${Math.round(c.x)}px, ${Math.round(c.y)}px) translate(-50%, -100%)` }}
+                  style={{
+                    transform: `translate(${Math.round(c.x)}px, ${Math.round(c.y)}px) translate(-50%, -100%)`,
+                  }}
                   className={`absolute top-0 left-0 rounded-md border ${borderClass} bg-[#09101c]/88 px-2.5 py-1 shadow-lg`}
                 >
                   <div className="whitespace-nowrap text-[11px] font-semibold text-slate-100">
@@ -316,9 +424,8 @@ export function App() {
         </div>
       )}
 
-      {/* Clean Single-Row Top Header Bar */}
+      {/* Clean Single-Row Top Header Bar (3 Tabs Only — No Teardown Tab) */}
       <header className="pointer-events-none fixed inset-x-0 top-0 z-30 flex items-center justify-between gap-4 px-5 py-3">
-        {/* Brand */}
         <div className="pointer-events-auto flex items-baseline gap-3">
           <span className="text-base font-bold tracking-tight text-white whitespace-nowrap shrink-0">
             VITA-PULSE
@@ -328,7 +435,6 @@ export function App() {
           </span>
         </div>
 
-        {/* Center Primary 3-Tab Navigation */}
         <nav
           aria-label="Simulation modules"
           className="pointer-events-auto flex items-center gap-1 rounded-lg border border-slate-700/75 bg-[#0b1220]/90 p-1 shadow-lg"
@@ -345,8 +451,8 @@ export function App() {
               onClick={() => handleSelectTab(t.id)}
               className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 sim.tab === t.id
-                  ? 'bg-sky-500/25 text-sky-100 border border-sky-400/50'
-                  : 'text-slate-300 hover:bg-slate-800/70 hover:text-white border border-transparent'
+                  ? 'border border-sky-400/50 bg-sky-500/25 text-sky-100'
+                  : 'border border-transparent text-slate-300 hover:bg-slate-800/70 hover:text-white'
               }`}
             >
               {t.label}
@@ -354,7 +460,6 @@ export function App() {
           ))}
         </nav>
 
-        {/* Right Actions: Cinematic View & Reference Blueprints Drawer */}
         <div className="pointer-events-auto flex items-center gap-2 shrink-0">
           <button
             onClick={() => {
@@ -371,7 +476,7 @@ export function App() {
             }`}
           >
             <Film className="h-3.5 w-3.5" />
-            <span className="hidden md:inline">Cinematic View</span>
+            <span className="hidden md:inline">Cutscene View</span>
           </button>
 
           <button
@@ -392,12 +497,12 @@ export function App() {
         </div>
       )}
 
-      {/* Tab 1 Detection Clinical Panels (compact corners, collapsible toggle) */}
+      {/* Tab 1 Detection Clinical Panels */}
       {sim.tab === 'detection' && !sim.cinematicActive && !hudHidden && (
         <>
           <div className="pointer-events-auto fixed top-20 left-5 z-20 hidden lg:block">
             <WaveformPanel
-              timeline={sim.timeline}
+              timeline={detectPhase}
               consensusScore={sim.consensusScore}
               alertState={sim.alertState}
               shearStressPa={sim.shearStressPa}
@@ -419,7 +524,7 @@ export function App() {
 
           <button
             onClick={() => setHudHidden((prev) => !prev)}
-            className="fixed right-5 bottom-24 z-20 hidden rounded border border-slate-700/70 bg-[#0b1220]/85 px-2.5 py-1 text-[10px] font-medium text-slate-400 hover:text-slate-100 lg:block cursor-pointer"
+            className="fixed right-5 bottom-36 z-20 hidden rounded border border-slate-700/70 bg-[#0b1220]/85 px-2.5 py-1 text-[10px] font-medium text-slate-400 hover:text-slate-100 lg:block cursor-pointer"
           >
             Hide Telemetry
           </button>
@@ -435,20 +540,20 @@ export function App() {
         </button>
       )}
 
-      {/* Layer 4 Quick Legend for Mode 2 */}
+      {/* Mode 2 Compact Legend */}
       {sim.tab === 'deployment' && sim.deploymentMode === 'layers2to4' && !sim.cinematicActive && (
         <div className="pointer-events-none fixed top-20 left-5 z-20 hidden rounded-lg border border-slate-700/75 bg-[#0b1220]/88 px-3.5 py-2.5 text-[11px] text-slate-300 md:block">
           <div className="font-semibold text-slate-100">Left Subclavicular Pocket</div>
           <div className="mt-1.5 space-y-1">
             <div>PulseNode · 45 × 18 × 4.5 mm · Titanium</div>
             <div>DoseCore · 55 × 38 × 10 mm · 1.5 mL Cartridge</div>
-            <div className="text-sky-300">Catheter · Left subclavian vein → SVC</div>
-            <div className="text-rose-300">Aortic Arch · Pulmonary Trunk</div>
+            <div className="text-sky-300">SVC → RA → RV → Pulm Art → Lungs</div>
+            <div className="text-emerald-300">Pulm Vein → LA → LV → Aorta → LAD → Washout</div>
           </div>
         </div>
       )}
 
-      {/* Cinematic View Overlay (Live 3D Camera + Veo MP4 Generation) */}
+      {/* Optional Cutscene View Overlay (Real-time 3D loops) */}
       <CinematicOverlay
         active={sim.cinematicActive}
         sceneId={sim.cinematicScene}
@@ -464,21 +569,31 @@ export function App() {
         deploymentMode={sim.deploymentMode}
         onSelectDeploymentMode={handleSelectDeploymentMode}
         refillStep={sim.refillStep}
-        onSelectRefillStep={(step) =>
-          setSim((prev) => ({ ...prev, refillStep: step, timeline: 0.08, playing: true }))
-        }
+        onSelectRefillStep={handleSelectRefillStep}
         timeline={sim.timeline}
-        onScrubTimeline={(val) => setSim((prev) => ({ ...prev, timeline: val, playing: false }))}
+        onScrubTimeline={(val) =>
+          setSim((prev) => deriveStateFromTimeline({ ...prev, playing: false }, val))
+        }
         playing={sim.playing}
         onTogglePlay={() => setSim((prev) => ({ ...prev, playing: !prev.playing }))}
+        speed={sim.speed}
+        onSelectSpeed={(speed) => setSim((prev) => ({ ...prev, speed }))}
         onResetTimeline={() =>
-          setSim((prev) => ({
-            ...prev,
-            timeline: 0,
-            doseCoreLocked: false,
-            hospitals: prev.tab === 'detection' ? INITIAL_HOSPITALS : prev.hospitals,
-            alertState: prev.tab === 'detection' ? 'normal' : prev.alertState,
-          }))
+          setSim((prev) =>
+            deriveStateFromTimeline(
+              {
+                ...prev,
+                hospitals: INITIAL_HOSPITALS,
+                alertState: 'normal',
+                bystanderAlertSent: false,
+                clotDissolution: 0,
+                washoutPct: 0,
+                doseCoreLocked: false,
+                recalibrated: false,
+              },
+              0
+            )
+          )
         }
         showLabels={sim.showLabels}
         onToggleLabels={() => setSim((prev) => ({ ...prev, showLabels: !prev.showLabels }))}
@@ -486,6 +601,14 @@ export function App() {
         onToggleSkeleton={() => setSim((prev) => ({ ...prev, showSkeleton: !prev.showSkeleton }))}
         showUpperLimb={sim.showUpperLimb}
         onToggleUpperLimb={() => setSim((prev) => ({ ...prev, showUpperLimb: !prev.showUpperLimb }))}
+        showCirculatoryGlb={sim.showCirculatoryGlb}
+        onToggleCirculatoryGlb={() =>
+          setSim((prev) => ({ ...prev, showCirculatoryGlb: !prev.showCirculatoryGlb }))
+        }
+        showProductGlbs={sim.showProductGlbs}
+        onToggleProductGlbs={() =>
+          setSim((prev) => ({ ...prev, showProductGlbs: !prev.showProductGlbs }))
+        }
         showImplantCutaway={sim.showImplantCutaway}
         onToggleCutaway={() =>
           setSim((prev) => ({ ...prev, showImplantCutaway: !prev.showImplantCutaway }))
@@ -495,8 +618,11 @@ export function App() {
         onUploadFile={handleUploadFile}
         onApplyPreset={(preset) => controllerRef.current?.applyCameraPreset(preset)}
         clotDissolution={sim.clotDissolution}
+        washoutPct={sim.washoutPct}
+        transitStageIndex={sim.transitStageIndex}
         shearStressPa={sim.shearStressPa}
         doseCoreLocked={sim.doseCoreLocked}
+        recalibrated={sim.recalibrated}
       />
 
       {/* Collapsible Reference Blueprints & Docs Drawer */}

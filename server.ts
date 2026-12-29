@@ -7,32 +7,116 @@ const PORT = Number(process.env.PORT) || 3000;
 const HOST = '0.0.0.0';
 const isProd = process.env.NODE_ENV === 'production';
 
-const GITHUB_COMMIT_SHA = '0d5f7dfe497f97850e3af483a9e21880472d4e92';
-const CDN_SHA_BASE = `https://cdn.jsdelivr.net/gh/Ihumeran/Vita-Pulse-simulation-v2@${GITHUB_COMMIT_SHA}/`;
-const RAW_BRANCH_BASE = 'https://raw.githubusercontent.com/Ihumeran/Vita-Pulse-simulation-v2/vita-pulse-files/';
+const MAIN_SHA = '13f10198a4ecda860d57772782f8ce680045d24c';
+const FILES_SHA = 'b4722f1599d35c7187294c60daf2f6eaff78d9f8';
 
-// Strictly allowlisted repository assets with accurate MIME types
-const ALLOWED_ASSETS: Record<string, string> = {
-  '3D/anatomical-human-heart.glb': 'model/gltf-binary',
-  '3D/human_heart_3d_model.glb': 'model/gltf-binary',
-  '3D/overview-skeleton.glb': 'model/gltf-binary',
-  '3D/upper-limb.glb': 'model/gltf-binary',
-  'doc/Synopsis': 'application/pdf',
-  'images/Module A- Breakdown': 'image/png',
-  'images/Module A- Placement': 'image/png',
-  'images/Module A- Sketch': 'image/png',
-  'images/Module B- Breakdown': 'image/png',
-  'images/Module B- Placement': 'image/png',
-  'images/Module B- Sketch': 'image/png',
-  'images/Steps': 'image/png',
-  'images/VitaPulse system': 'image/png',
-};
+const CDN_MAIN_BASE = `https://cdn.jsdelivr.net/gh/Ihumeran/Vita-Pulse-simulation-v2@${MAIN_SHA}/`;
+const RAW_MAIN_BASE = 'https://raw.githubusercontent.com/Ihumeran/Vita-Pulse-simulation-v2/main/';
+const CDN_FILES_BASE = `https://cdn.jsdelivr.net/gh/Ihumeran/Vita-Pulse-simulation-v2@${FILES_SHA}/`;
+const RAW_FILES_BASE =
+  'https://raw.githubusercontent.com/Ihumeran/Vita-Pulse-simulation-v2/vita-pulse-files/';
 
-const assetCache = new Map<string, { buffer: Buffer; contentType: string }>();
+interface AssetSpec {
+  contentType: string;
+  candidates: string[];
+}
 
 function encodeRepoPath(repoPath: string): string {
   return repoPath.split('/').map(encodeURIComponent).join('/');
 }
+
+function mainFileUrls(mainPath: string, filesPath?: string): string[] {
+  const urls = [
+    `${CDN_MAIN_BASE}${encodeRepoPath(mainPath)}`,
+    `${RAW_MAIN_BASE}${encodeRepoPath(mainPath)}`,
+  ];
+  if (filesPath) {
+    urls.push(`${CDN_FILES_BASE}${encodeRepoPath(filesPath)}`);
+    urls.push(`${RAW_FILES_BASE}${encodeRepoPath(filesPath)}`);
+  }
+  return urls;
+}
+
+function branchFileUrls(filesPath: string): string[] {
+  return [
+    `${CDN_FILES_BASE}${encodeRepoPath(filesPath)}`,
+    `${RAW_FILES_BASE}${encodeRepoPath(filesPath)}`,
+  ];
+}
+
+// Strictly allowlisted repository assets with accurate MIME types across main + vita-pulse-files
+const ALLOWED_ASSETS: Record<string, AssetSpec> = {
+  '3D/Beating heart.glb': {
+    contentType: 'model/gltf-binary',
+    candidates: mainFileUrls('Beating heart.glb', '3D/Beating heart.glb'),
+  },
+  '3D/CirculatorySystem.glb': {
+    contentType: 'model/gltf-binary',
+    candidates: mainFileUrls('CirculatorySystem.glb', '3D/CirculatorySystem.glb'),
+  },
+  '3D/Module A- Actual Product.glb': {
+    contentType: 'model/gltf-binary',
+    candidates: mainFileUrls('Module A- Actual Product.glb', '3D/Module A- Actual Product.glb'),
+  },
+  '3D/Module B- Actual Product.glb': {
+    contentType: 'model/gltf-binary',
+    candidates: mainFileUrls('Module B- Actual Product.glb', '3D/Module B- Actual Product.glb'),
+  },
+  '3D/anatomical-human-heart.glb': {
+    contentType: 'model/gltf-binary',
+    candidates: branchFileUrls('3D/anatomical-human-heart.glb'),
+  },
+  '3D/human_heart_3d_model.glb': {
+    contentType: 'model/gltf-binary',
+    candidates: branchFileUrls('3D/human_heart_3d_model.glb'),
+  },
+  '3D/overview-skeleton.glb': {
+    contentType: 'model/gltf-binary',
+    candidates: branchFileUrls('3D/overview-skeleton.glb'),
+  },
+  '3D/upper-limb.glb': {
+    contentType: 'model/gltf-binary',
+    candidates: branchFileUrls('3D/upper-limb.glb'),
+  },
+  'doc/Synopsis': {
+    contentType: 'application/pdf',
+    candidates: branchFileUrls('doc/Synopsis'),
+  },
+  'images/Module A- Breakdown': {
+    contentType: 'image/png',
+    candidates: branchFileUrls('images/Module A- Breakdown'),
+  },
+  'images/Module A- Placement': {
+    contentType: 'image/png',
+    candidates: branchFileUrls('images/Module A- Placement'),
+  },
+  'images/Module A- Sketch': {
+    contentType: 'image/png',
+    candidates: branchFileUrls('images/Module A- Sketch'),
+  },
+  'images/Module B- Breakdown': {
+    contentType: 'image/png',
+    candidates: branchFileUrls('images/Module B- Breakdown'),
+  },
+  'images/Module B- Placement': {
+    contentType: 'image/png',
+    candidates: branchFileUrls('images/Module B- Placement'),
+  },
+  'images/Module B- Sketch': {
+    contentType: 'image/png',
+    candidates: branchFileUrls('images/Module B- Sketch'),
+  },
+  'images/Steps': {
+    contentType: 'image/png',
+    candidates: branchFileUrls('images/Steps'),
+  },
+  'images/VitaPulse system': {
+    contentType: 'image/png',
+    candidates: branchFileUrls('images/VitaPulse system'),
+  },
+};
+
+const assetCache = new Map<string, { buffer: Buffer; contentType: string }>();
 
 async function startServer() {
   const app = express();
@@ -44,8 +128,8 @@ async function startServer() {
 
   app.get('/api/asset', async (req, res) => {
     const requestedPath = String(req.query.path || '');
-    const contentType = ALLOWED_ASSETS[requestedPath];
-    if (!contentType) {
+    const spec = ALLOWED_ASSETS[requestedPath];
+    if (!spec) {
       res.status(404).json({ error: 'Asset path is not allowlisted.' });
       return;
     }
@@ -59,29 +143,26 @@ async function startServer() {
       return;
     }
 
-    const encoded = encodeRepoPath(requestedPath);
-    const urls = [`${CDN_SHA_BASE}${encoded}`, `${RAW_BRANCH_BASE}${encoded}`];
-
-    for (const url of urls) {
+    for (const url of spec.candidates) {
       try {
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 15_000);
+        const timeoutId = setTimeout(() => controller.abort(), 30_000);
         const upstream = await fetch(url, { signal: controller.signal });
         clearTimeout(timeoutId);
         if (!upstream.ok) continue;
 
         const arrayBuf = await upstream.arrayBuffer();
         const buffer = Buffer.from(arrayBuf);
-        if (buffer.length < 64) {
-          res.status(404).json({
-            error: 'Repository asset is a placeholder stub (empty file).',
-            size: buffer.length,
-          });
-          return;
+        if (buffer.length < 128) {
+          // Placeholder stub in this candidate; try next
+          continue;
         }
 
-        assetCache.set(requestedPath, { buffer, contentType });
-        res.setHeader('Content-Type', contentType);
+        // Only cache files <= 18 MB to stay memory friendly
+        if (buffer.length <= 18 * 1024 * 1024) {
+          assetCache.set(requestedPath, { buffer, contentType: spec.contentType });
+        }
+        res.setHeader('Content-Type', spec.contentType);
         res.setHeader('Cache-Control', 'public, max-age=86400');
         res.setHeader('Access-Control-Allow-Origin', '*');
         res.send(buffer);
@@ -91,7 +172,9 @@ async function startServer() {
       }
     }
 
-    res.status(502).json({ error: 'Failed to retrieve asset from GitHub/CDN.' });
+    res.status(404).json({
+      error: 'Asset unavailable or only a placeholder stub exists in the repository.',
+    });
   });
 
   if (!isProd) {

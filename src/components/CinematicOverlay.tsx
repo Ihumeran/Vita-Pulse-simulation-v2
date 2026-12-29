@@ -27,10 +27,10 @@ export const CinematicOverlay: React.FC<CinematicOverlayProps> = ({
           <div className="flex items-center gap-2">
             <Film className="h-4 w-4 text-sky-400" />
             <span className="text-xs font-semibold text-slate-100">
-              Cinematic View
+              Cutscene View
             </span>
             <span className="text-[11px] text-slate-400">
-              · {currentScene.title} · Real-time 3D loop
+              · {currentScene.title} · Real-time 3D loop (offline timeline)
             </span>
           </div>
 

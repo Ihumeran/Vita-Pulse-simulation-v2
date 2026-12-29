@@ -4,7 +4,9 @@ export type DeploymentMode = 'layer1' | 'layers2to4' | 'layer5';
 
 export type HeartModelKey =
   | 'anatomical-heart'
+  | 'beating-heart'
   | 'alternate-heart'
+  | 'circulatory-overlay'
   | 'skeleton-overlay'
   | 'upper-limb'
   | 'custom';
@@ -31,6 +33,8 @@ export interface HospitalNode {
 export interface AssetLoadState {
   heartSource: 'cdn' | 'proxy' | 'procedural' | 'custom';
   heartName: string;
+  productGlbLoaded: boolean;
+  circulatoryGlbStatus: 'idle' | 'loading' | 'loaded' | 'procedural';
   skeletonStatus: 'loaded' | 'procedural' | 'hidden';
   limbStatus: 'loaded' | 'procedural' | 'hidden';
   loading: boolean;
@@ -51,14 +55,16 @@ export interface CalloutItem {
 export interface SimulationState {
   tab: SimulationTab;
   deploymentMode: DeploymentMode;
-  timeline: number; // 0..1 normalized
+  timeline: number; // 0..1 unified A-to-Z master timeline
   playing: boolean;
-  speed: number;
+  speed: number; // 0.5 | 1 | 2
   refillStep: RefillStep;
   showLabels: boolean;
   showSkeleton: boolean;
   showUpperLimb: boolean;
+  showCirculatoryGlb: boolean;
   showImplantCutaway: boolean;
+  showProductGlbs: boolean;
   cinematicActive: boolean;
   cinematicScene: CinematicSceneId;
   activeHeartModel: HeartModelKey;
@@ -68,10 +74,13 @@ export interface SimulationState {
   bystanderAlertSent: boolean;
   doseCoreLocked: boolean;
   clotDissolution: number; // 0..1
+  washoutPct: number; // 0..1
+  transitStageIndex: number; // 0..11
   shearStressPa: number; // Pa
   pressureMmHg: number;
   telemetryRssiDbm: number;
   septumSealPct: number;
+  recalibrated: boolean;
 }
 
 export interface CameraPreset {
